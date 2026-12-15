@@ -1,6 +1,6 @@
 {
-  "name": "Voice Notes",
-  "short_name": "Voice Notes",
+  "name": "Leah's Voice Notes",
+  "short_name": "Leah's Voice Notes",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
