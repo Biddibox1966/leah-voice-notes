@@ -1,4 +1,4 @@
-const CACHE = 'leah-voice-notes-v2';
+const CACHE = 'leah-voice-notes-v3';
 const SHELL = [
   './',
   'index.html',

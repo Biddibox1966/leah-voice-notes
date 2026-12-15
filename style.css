@@ -88,7 +88,7 @@ h1 {
   margin: 10px 0 12px;
 }
 
-.record-btn.starting { background: radial-gradient(circle at 35% 30%, #E6DCF8 0%, #CDBDF0 55%, #B6A2E4 100%); }
+.record-btn.starting { background: radial-gradient(circle at 35% 30%, #DCEBFA 0%, #BFD8F2 55%, #9FC3EA 100%); }
 .record-btn.listening {
   background: radial-gradient(circle at 35% 30%, #EE9CBB 0%, #D95C8B 55%, #C2477A 100%);
   animation: pulse 1.4s ease-in-out infinite;
@@ -259,3 +259,21 @@ h2 { margin: 0; font-size: 24px; color: var(--ink); }
   font-size: 18px;
   color: #9A7BA6;
 }
+
+/* ---------- paused: iPhone stopped listening; waiting for a tap ---------- */
+.record-btn.paused {
+  background: radial-gradient(circle at 35% 30%, #DCEBFA 0%, #BFD8F2 55%, #9FC3EA 100%);
+  box-shadow: 0 10px 28px rgba(80, 130, 190, 0.3), 0 0 0 10px rgba(169, 205, 234, 0.55);
+}
+.record-btn.paused .record-label { font-size: 21px; text-align: center; line-height: 1.2; padding: 0 14px; }
+.btn-done {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+  background: var(--rose-deep);
+  color: #FFFFFF;
+  min-height: 60px;
+  font-size: 21px;
+}
+.btn-done[hidden] { display: none; }
+.btn-done:active { background: var(--rose-darker); }

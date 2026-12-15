@@ -6,13 +6,11 @@
   const KEY = "leahvoicenotes:v1";
   const START_WATCHDOG_MS = 3500;   // no sign the recogniser started -> give up and say so
   const STOP_GRACE_MS = 2500;       // asked to stop but no end event -> force-reset and still save
-  const MAX_RESTARTS = 40;          // safety cap on auto-restarts after iOS ends recognition on its own
-  const MAX_QUICK_EMPTY_ENDS = 3;   // restart keeps ending straight away with nothing new -> stop looping
-  const QUICK_END_MS = 1500;
+  const DRAFT_KEY = "leahvoicenotes:draft:v1";   // text heard in an unfinished note, so nothing is lost if the app is closed
 
   const $ = (id) => document.getElementById(id);
   const recordBtn = $("recordBtn"), recordLabel = $("recordLabel"), statusEl = $("status"), liveEl = $("live");
-  const typeInput = $("typeInput"), typeAddBtn = $("typeAddBtn");
+  const typeInput = $("typeInput"), typeAddBtn = $("typeAddBtn"), doneBtn = $("doneBtn");
   const deleteBtn = $("deleteBtn"), emptyEl = $("empty"), listEl = $("noteList"), notesTitle = $("notesTitle");
 
   /* ---------- storage ---------- */
@@ -157,22 +155,27 @@
   const speechLog = (window.__speechLog = []);
   const logSpeech = (ev) => { speechLog.push(ev); if (speechLog.length > 60) speechLog.shift(); };
 
-  // UI state of the big button: "idle" | "starting" | "listening" | "saving"
+  // UI state of the big button: "idle" | "starting" | "listening" | "paused" | "saving"
   function setRecordUi(state) {
     recordBtn.classList.toggle("starting", state === "starting");
     recordBtn.classList.toggle("listening", state === "listening");
+    recordBtn.classList.toggle("paused", state === "paused");
     recordBtn.classList.toggle("saving", state === "saving");
     recordBtn.setAttribute("aria-pressed", String(state === "starting" || state === "listening"));
     recordLabel.textContent =
       state === "starting" ? "Starting… tap to cancel" :
       state === "listening" ? "Tap to stop" :
+      state === "paused" ? "Tap to keep going" :
       state === "saving" ? "Saving…" : "Tap to talk";
+    doneBtn.hidden = state !== "paused";
   }
 
   /* A recording "session" lasts from the tap that starts it until it is saved.
-     iOS often ends recognition by itself after a pause. If the user hasn't tapped stop,
-     we start a fresh recogniser and append what it hears. If that restart can't start
-     (e.g. iOS wants a new tap), we save what was heard and go back to idle. */
+     iOS often ends recognition by itself after a pause. We never restart the microphone
+     without a tap (iOS may refuse or ask again). Instead the note waits, "paused":
+     everything heard so far stays on screen, the button says "Tap to keep going", and
+     the next tap starts a fresh recogniser whose words are added to the same note.
+     "Done – save note" (or tapping to stop while listening) saves it. */
   let session = null;
 
   function joinParts(a, b) {
@@ -192,16 +195,39 @@
       everStarted: false,
       userStopped: false,
       finished: false,
-      restarts: 0,
+      paused: false,      // recogniser ended by itself; waiting for "Tap to keep going" or Done
       betweenInstances: false,
-      quickEmptyEnds: 0,
-      instanceAt: 0,
       code: "",
       startTimer: null, silenceTimer: null, graceTimer: null
     };
   }
   const sessionText = (s) => joinParts(s.committed, s.current);
   const clearTimers = (s) => { clearTimeout(s.startTimer); clearTimeout(s.silenceTimer); clearTimeout(s.graceTimer); };
+
+  // Safety copy of the unfinished text (not a saved note). Removed once the note is saved.
+  function writeDraft(s) {
+    try {
+      const t = sessionText(s);
+      if (t) localStorage.setItem(DRAFT_KEY, JSON.stringify({ text: t, at: Date.now() }));
+      else localStorage.removeItem(DRAFT_KEY);
+    } catch { /* ignore */ }
+  }
+  function clearDraft() { try { localStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ } }
+
+  function pauseSession(s, problem) {
+    if (s.finished) return;
+    clearTimers(s);
+    s.paused = true;
+    s.rec = null;
+    writeDraft(s);
+    const text = sessionText(s);
+    logSpeech("paused:" + (problem || "ok") + ":" + text.length);
+    setRecordUi("paused");
+    setLive(text, true);
+    const tail = text ? "Tap the button to keep going, or tap \"Done – save note\"." : "Tap the button to try again, or tap \"Done – save note\".";
+    if (problem) setStatus(speechMessage(problem).replace(/ Tap the button and try again\./, "") + " " + tail, { error: true });
+    else setStatus("Paused. " + tail);
+  }
 
   function finishSession(s, why) {
     if (s.finished) return;
@@ -212,6 +238,7 @@
     setLive("", false);
     const text = sessionText(s);
     logSpeech("finish:" + why + ":" + (s.code || "ok") + ":" + text.length);
+    if (session === null) clearDraft();
     if (text) {
       const n = addNote(text);
       if (n) {
@@ -278,6 +305,7 @@
         s.current = joinParts(fin, interim);
         markStarted("result");
         setLive(sessionText(s), true);
+        writeDraft(s);
       };
 
       rec.onerror = (e) => {
@@ -294,26 +322,20 @@
         s.committed = joinParts(s.committed, s.current);
         s.current = "";
         if (s.userStopped) { finishSession(s, "stopped"); return; }
-        // Ended by itself while the user still wants to record.
+        // Ended by itself while the user still wants to record: wait for her tap, never restart on our own.
         const fatal = s.code && !["no-speech"].includes(s.code);
-        const before = s.committedLenAtInstanceStart || 0;
-        const addedNothing = s.committed.length <= before;
-        if (Date.now() - s.instanceAt < QUICK_END_MS && addedNothing) s.quickEmptyEnds++; else s.quickEmptyEnds = 0;
-        if (fatal || !s.everStarted || s.restarts >= MAX_RESTARTS || s.quickEmptyEnds >= MAX_QUICK_EMPTY_ENDS) {
+        if (fatal || (!s.everStarted && !sessionText(s))) {
           if (!s.everStarted && !s.code && !sessionText(s)) s.code = "no-start";
           finishSession(s, "ended-itself");
           return;
         }
-        clearTimers(s);
-        s.restarts++;
-        s.betweenInstances = true;
-        logSpeech("restart:" + s.restarts);
-        setStatus("Still listening… keep talking, or tap to stop");
-        startInstance(s, true);
+        const problem = !s.everStarted ? "no-start" : (s.code === "no-speech" && !sessionText(s)) ? "no-speech" : "";
+        s.code = "";
+        pauseSession(s, problem);
       };
 
       s.rec = rec;
-      logSpeech(isRestart ? "start() restart" : "start()");
+      logSpeech(isRestart ? "start() continue" : "start()");
       rec.start();                                  // synchronous with the tap for the first instance
       s.betweenInstances = false;
       if (s.userStopped && isRestart) {           // user tapped stop before the restart began
@@ -325,10 +347,10 @@
         if (stale() || s.started) return;
         logSpeech("watchdog");
         if (isRestart && sessionText(s)) {
-          // restart never got going: keep what we heard
+          // continuing never got going: keep what we heard and wait, paused, for another tap
           s.instance++;                             // ignore late events from this instance
           try { rec.abort(); } catch { /* ignore */ }
-          finishSession(s, "restart-failed");
+          pauseSession(s, "no-start");
           return;
         }
         s.code = s.code || "no-start";
@@ -338,7 +360,7 @@
       }, START_WATCHDOG_MS);
     } catch (err) {
       logSpeech("throw:" + (err && err.name));
-      if (isRestart && sessionText(s)) { finishSession(s, "restart-threw"); return; }
+      if (isRestart && sessionText(s)) { pauseSession(s, "start-failed"); return; }
       s.code = s.code || "start-failed";
       finishSession(s, "throw");
     }
@@ -350,10 +372,6 @@
     setRecordUi("saving");
     setStatus("Saving…");
     logSpeech("stop()");
-    if (s.betweenInstances) {          // between recognisers (auto-restart gap): nothing to stop, save now
-      finishSession(s, "stopped-in-gap");
-      return;
-    }
     if (!s.rec) { finishSession(s, "stopped-no-rec"); return; }
     try { s.rec.stop(); } catch { /* ignore */ }
     clearTimeout(s.graceTimer);
@@ -368,7 +386,28 @@
     }, STOP_GRACE_MS);
   }
 
+  // Continue a paused note: fresh recogniser, started synchronously inside the tap.
+  function resumeSession(s) {
+    s.paused = false;
+    s.code = "";
+    setRecordUi("starting");
+    setLive(sessionText(s), true);
+    setStatus("Starting…");
+    logSpeech("resume");
+    startInstance(s, true);
+  }
+
+  // Save the paused note as it is.
+  function doneSession(s) {
+    if (!s || s.finished || !s.paused) return;
+    s.userStopped = true;
+    logSpeech("done");
+    finishSession(s, "done");
+  }
+  doneBtn.addEventListener("click", () => { if (session) doneSession(session); });
+
   recordBtn.addEventListener("click", () => {
+    if (session && session.paused) { resumeSession(session); return; }
     if (session) { stopSession(session); return; }
     if (!speechSupported()) {
       setStatus(UNSUPPORTED, { error: true });
@@ -392,6 +431,17 @@
     s.committed = joinParts(s.committed, s.current);
     s.current = "";
     finishSession(s, "page-hidden");
+  }
+  // If the app was closed before that could happen, the safety copy is saved as a note on the next open.
+  function recoverDraft() {
+    let d = null;
+    try { d = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null"); } catch { d = null; }
+    clearDraft();
+    const t = d && typeof d.text === "string" ? tidySentence(d.text) : "";
+    if (!t) return;
+    if (notes.some((n) => n.text === t && Date.now() - n.created < 24 * 3600 * 1000)) return;   // already saved
+    notes.unshift({ id: newId(), text: t, created: Number(d.at) || Date.now(), ticked: false });
+    saveNotes();
   }
   window.addEventListener("pagehide", saveOnLeave);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveOnLeave(); });
@@ -420,12 +470,13 @@
 
   /* ---------- boot ---------- */
   notes = loadNotes();
+  recoverDraft();
   render();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 
   // small hook for tests / debugging
   window.__voiceNotes = {
-    get state() { return session ? (session.userStopped ? "saving" : (session.started || session.everStarted) ? "listening" : "starting") : "idle"; },
+    get state() { return session ? (session.userStopped ? "saving" : session.paused ? "paused" : session.started ? "listening" : "starting") : "idle"; },
     get notes() { return notes.slice(); },
     KEY
   };
