@@ -443,8 +443,82 @@
     notes.unshift({ id: newId(), text: t, created: Number(d.at) || Date.now(), ticked: false });
     saveNotes();
   }
-  window.addEventListener("pagehide", saveOnLeave);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveOnLeave(); });
+  // Leaving the app also saves anything typed in the typing box as a real note.
+  function leaveAll() {
+    saveOnLeave();
+    if (clean(typeInput.value) || typedAutoId) autoSaveTyped();
+  }
+  window.addEventListener("pagehide", leaveAll);
+  window.addEventListener("beforeunload", leaveAll);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") leaveAll(); });
+  window.addEventListener("freeze", leaveAll);
+
+  /* ---------- auto-save of the typing box ----------
+     Text in "Or type a note" is saved as a real note when she leaves it without pressing Add:
+     leaving the box, the app being hidden or closed, or shortly after she stops typing.
+     The note made this way is remembered (typedAutoId) so more typing UPDATES it, and pressing
+     Add / Enter finishes that same note instead of adding a second copy. */
+  const TYPED_AUTO_KEY = "leahvoicenotes:typedauto:v1";   // { id, raw } of the note auto-saved from the typing box
+  const TYPED_DEBOUNCE_MS = 1500;
+  let typedAutoId = null, typedTimer = null;
+
+  function rememberTypedAuto(id) {
+    typedAutoId = id;
+    try {
+      if (id) localStorage.setItem(TYPED_AUTO_KEY, JSON.stringify({ id, raw: typeInput.value }));
+      else localStorage.removeItem(TYPED_AUTO_KEY);
+    } catch { /* ignore */ }
+  }
+  // On open: if the box still holds the same unsaved text (e.g. the page was reloaded), keep
+  // updating the note that was auto-saved from it instead of adding another.
+  function restoreTypedAuto() {
+    let d = null;
+    try { d = JSON.parse(localStorage.getItem(TYPED_AUTO_KEY) || "null"); } catch { d = null; }
+    if (d && d.id && typeof d.raw === "string" && typeInput.value === d.raw && clean(typeInput.value) && notes.some((n) => n.id === d.id)) typedAutoId = String(d.id);
+    else rememberTypedAuto(null);
+  }
+  const typedAutoNote = () => (typedAutoId ? notes.find((n) => n.id === typedAutoId) || null : null);
+
+  function autoSaveTyped() {
+    clearTimeout(typedTimer);
+    const t = tidySentence(typeInput.value);
+    const existing = typedAutoNote();
+    if (!t) {
+      // box emptied: never create a blank note. A note already auto-saved from this box is kept
+      // (she can delete it with the tick box); later typing starts a new note.
+      rememberTypedAuto(null);
+      return null;
+    }
+    if (existing) {
+      if (existing.text !== t) { existing.text = t; saveNotes(); render(); }
+      rememberTypedAuto(existing.id);
+      return existing;
+    }
+    if (typedAutoId) rememberTypedAuto(null);      // auto-saved copy was deleted meanwhile
+    const n = { id: newId(), text: t, created: Date.now(), ticked: false };
+    notes.unshift(n);
+    saveNotes();
+    render();
+    rememberTypedAuto(n.id);
+    return n;
+  }
+
+  typeInput.addEventListener("input", () => {
+    clearTimeout(typedTimer);
+    typedTimer = setTimeout(autoSaveTyped, TYPED_DEBOUNCE_MS);
+  });
+  typeInput.addEventListener("blur", () => { if (clean(typeInput.value) || typedAutoId) autoSaveTyped(); });
+  // Tapping somewhere else on the page counts as leaving the box (iPhone doesn't always blur it).
+  document.addEventListener("pointerdown", (e) => {
+    const t = e.target;
+    if (t === typeInput || (t.closest && t.closest(".typebox"))) return;
+    if (document.activeElement === typeInput && (clean(typeInput.value) || typedAutoId)) autoSaveTyped();
+  }, true);
+  document.addEventListener("touchstart", (e) => {
+    const t = e.target;
+    if (t === typeInput || (t.closest && t.closest(".typebox"))) return;
+    if (document.activeElement === typeInput && (clean(typeInput.value) || typedAutoId)) autoSaveTyped();
+  }, true);
 
   /* ---------- type-a-note fallback ---------- */
   function submitTyped() {
@@ -452,9 +526,25 @@
     if (!t) { setStatus("Type something first."); typeInput.focus(); return; }
     const wasRecording = !!session;
     if (session) saveOnLeave();                     // finish (and save) any voice recording first, synchronously
-    const n = addNote(t);
+    clearTimeout(typedTimer);
+    let n;
+    const auto = typedAutoNote();
+    const hadAuto = !!typedAutoId;
+    rememberTypedAuto(null);
+    if (hadAuto && auto) {
+      // this box's text was already auto-saved: finish that same note (no duplicate), newest first
+      notes = notes.filter((x) => x !== auto);
+      auto.text = tidySentence(t);
+      notes.unshift(auto);
+      saveNotes();
+      render();
+      n = auto;
+    } else {
+      n = addNote(t);
+    }
     if (wasRecording && n) setStatus("Saved your voice note and your typed note.");
     typeInput.value = "";
+    rememberTypedAuto(null);
     autosize();
     if (n) setStatus("Saved your note.");
   }
@@ -471,6 +561,7 @@
   /* ---------- boot ---------- */
   notes = loadNotes();
   recoverDraft();
+  restoreTypedAuto();
   render();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 
