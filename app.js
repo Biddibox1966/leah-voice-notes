@@ -167,7 +167,7 @@
       state === "listening" ? "Tap to stop" :
       state === "paused" ? "Tap to keep going" :
       state === "saving" ? "Saving…" : "Tap to talk";
-    doneBtn.hidden = state !== "paused";
+    if (doneBtn) doneBtn.hidden = state !== "paused";
   }
 
   /* A recording "session" lasts from the tap that starts it until it is saved.
@@ -404,7 +404,7 @@
     logSpeech("done");
     finishSession(s, "done");
   }
-  doneBtn.addEventListener("click", () => { if (session) doneSession(session); });
+  if (doneBtn) doneBtn.addEventListener("click", () => { if (session) doneSession(session); });
 
   recordBtn.addEventListener("click", () => {
     if (session && session.paused) { resumeSession(session); return; }
