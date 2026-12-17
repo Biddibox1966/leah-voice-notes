@@ -277,31 +277,3 @@ h2 { margin: 0; font-size: 24px; color: var(--ink); }
 }
 .btn-done[hidden] { display: none; }
 .btn-done:active { background: var(--rose-darker); }
-
-/* ---------- v6: small diagnostics line (pale yellow) ---------- */
-.diag {
-  margin: 4px auto 0;
-  padding: 6px 12px;
-  max-width: 34em;
-  border-radius: 12px;
-  background: #FFF6CC;
-  color: #5C5C5C;
-  font-size: 18px;
-  line-height: 1.3;
-  text-align: center;
-  cursor: pointer;
-  overflow-wrap: anywhere;
-}
-.diag[hidden], .diag-list[hidden] { display: none; }
-.diag-list {
-  margin: 6px auto 0;
-  padding: 8px 12px 8px 14px;
-  max-width: 34em;
-  list-style: none;
-  border-radius: 12px;
-  background: #FFFBE6;
-  color: #4A4A4A;
-  font-size: 18px;
-  text-align: left;
-}
-.diag-list li { margin: 4px 0; overflow-wrap: anywhere; }

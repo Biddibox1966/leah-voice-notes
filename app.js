@@ -155,7 +155,7 @@
   const speechSupported = () => !!speechCtor();
   const speechMessage = (code) => (SPEECH_ERRORS[code] || SPEECH_ERRORS.default) + (code && code !== "no-speech" && code !== "default" ? ` [${code}]` : "");
   const speechLog = (window.__speechLog = []);
-  const logSpeech = (ev) => { speechLog.push(ev); if (speechLog.length > 60) speechLog.shift(); try { diagEvent(ev); } catch { /* ignore */ } };
+  const logSpeech = (ev) => { speechLog.push(ev); if (speechLog.length > 60) speechLog.shift(); };
 
   // UI state of the big button: "idle" | "starting" | "listening" | "paused" | "saving"
   function setRecordUi(state) {
@@ -310,7 +310,6 @@
     logSpeech("finish:" + why + ":" + (s.code || "ok") + ":" + text.length);
     if (session === null) clearDraft();
     if (session === null) clearPause();
-    diagEnd(why, s.code, !!text);
     if (text) {
       const n = addNote(text);
       if (n) {
@@ -318,7 +317,6 @@
         else if (why === "stop-timeout") setStatus("Saved your note.");
         else setStatus("Saved your note.");
       }
-      scheduleFreshPage(why);
       return;
     }
     // nothing heard
@@ -332,7 +330,6 @@
     } else {
       setStatus(speechMessage("no-speech"), { error: true });
     }
-    scheduleFreshPage(why);
   }
 
   // A start failed (threw, ended straight away without starting, or never signalled a start).
@@ -546,14 +543,13 @@
   if (doneBtn) doneBtn.addEventListener("click", () => { if (session) doneSession(session); });
 
   recordBtn.addEventListener("click", () => {
-    if (session && session.paused) { diagBegin("keep going"); resumeSession(session); return; }
+    if (session && session.paused) { resumeSession(session); return; }
     if (session) { stopSession(session); return; }
     if (!speechSupported()) {
       setStatus(UNSUPPORTED, { error: true });
       try { typeInput.focus(); } catch { /* ignore */ }
       return;
     }
-    diagBegin("tap");
     const s = newSession();
     session = s;
     setRecordUi("starting");
@@ -584,14 +580,12 @@
     saveNotes();
   }
   // Leaving the app also saves anything typed in the typing box as a real note.
-  let leavingByReload = false;
   function leaveAll(e) {
     const s = session;
-    if (s && !s.finished && s.paused && (leavingByReload || (e && (e.type === "pagehide" || e.type === "beforeunload")))) {
+    if (s && !s.finished && s.paused && (e && (e.type === "pagehide" || e.type === "beforeunload"))) {
       // paused ("Tap to keep going") and the page is going away: keep it paused for the next open
       writePause(s);
       writeDraft(s);
-      diagStore();
     } else {
       saveOnLeave();
     }
@@ -609,13 +603,12 @@
         // background and is still open a moment later, save it as a note as before.
         writePause(s0);
         writeDraft(s0);
-        diagStore();
         if (clean(typeInput.value) || typedAutoId) autoSaveTyped();
         clearTimeout(hiddenSaveTimer);
         hiddenSaveTimer = setTimeout(() => {
           hiddenSaveTimer = null;
           const s1 = session;
-          if (s1 && !s1.finished && s1.paused) { clearPause(); saveOnLeave(); diagStore(); }
+          if (s1 && !s1.finished && s1.paused) { clearPause(); saveOnLeave(); }
         }, 400);
         return;
       }
@@ -731,16 +724,8 @@
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitTyped(); }
   });
 
-  /* ---------- v6: fresh page after every take ----------
-     iOS can leave speech recognition unable to hear anything after the first session on a page.
-     After a take is saved (or fails) the page reloads itself, so the next tap starts like the
-     first recording after opening the app. Paused notes ("Tap to keep going") are not reloaded
-     mid-note, but if the page is reloaded while paused, the paused note comes back paused. */
+  /* ---------- paused note kept across a reload ---------- */
   const PAUSE_KEY = "leahvoicenotes:paused:v1";     // { text, at } while a note waits, paused
-  const BOX_KEY = "leahvoicenotes:typebox:v1";      // typing box contents to put back after our reload
-  const FLASH_KEY = "leahvoicenotes:flash:v1";      // status message to show again after our reload
-  const RELOAD_DELAY_MS = 1400;                     // let her read "Saved your note." first
-  let freshTimer = null;
 
   function writePause(s) {
     try {
@@ -774,139 +759,11 @@
     return true;
   }
 
-  function scheduleFreshPage(why) {
-    if (why === "page-hidden") return;              // the app is going away anyway
-    clearTimeout(freshTimer);
-    freshTimer = setTimeout(freshPage, RELOAD_DELAY_MS);
-  }
-  function freshPage() {
-    freshTimer = null;
-    if (session) return;                            // she already started another take
-    try {
-      if (typeInput.value) localStorage.setItem(BOX_KEY, typeInput.value); else localStorage.removeItem(BOX_KEY);
-      localStorage.setItem(FLASH_KEY, JSON.stringify({ msg: statusEl.textContent, error: statusEl.classList.contains("error"), at: Date.now() }));
-    } catch { /* ignore */ }
-    diagStore();
-    leavingByReload = true;
-    try {
-      const u = new URL(location.href);
-      u.searchParams.set("fresh", Date.now().toString(36));
-      location.replace(u.toString());
-    } catch { location.reload(); }
-  }
-  function cleanFreshQuery() {
-    try {
-      const u = new URL(location.href);
-      if (u.searchParams.has("fresh")) { u.searchParams.delete("fresh"); history.replaceState(null, "", u.pathname + (u.search || "") + u.hash); }
-    } catch { /* ignore */ }
-    // show the message from before the reload
-    try {
-      const f = JSON.parse(localStorage.getItem(FLASH_KEY) || "null");
-      localStorage.removeItem(FLASH_KEY);
-      if (f && f.msg && Date.now() - (Number(f.at) || 0) < 60000 && !(session && session.paused)) setStatus(f.msg, { error: !!f.error });
-    } catch { /* ignore */ }
-  }
-  function restoreTypedBox() {
-    try {
-      const v = localStorage.getItem(BOX_KEY);
-      localStorage.removeItem(BOX_KEY);
-      if (v && !typeInput.value) {
-        typeInput.value = v;
-        autosize();
-      }
-    } catch { /* ignore */ }
-  }
-
-  /* ---------- v6: on-screen diagnostics ---------- */
-  const DIAG_KEY = "leahvoicenotes:diag:v1";        // last attempts, newest first
-  const diagEl = $("diag"), diagListEl = $("diagList");
-  let diagCur = null;                               // current attempt { at, events: [] }
-  let diagHist = [];
-  function diagLoad() {
-    try { const a = JSON.parse(localStorage.getItem(DIAG_KEY) || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
-  }
-  function diagSave() { try { localStorage.setItem(DIAG_KEY, JSON.stringify(diagHist.slice(0, 5))); } catch { /* ignore */ } }
-  function diagBegin(kind) {
-    if (diagCur && !diagCur.done) diagStore();
-    diagCur = { at: Date.now(), kind, events: [], done: false };
-  }
-  function diagEvent(ev) {
-    if (!diagCur || diagCur.done) return;
-    diagCur.events.push(String(ev));
-    if (diagCur.events.length > 40) diagCur.events.shift();
-  }
-  function diagStore() {
-    if (!diagCur) return;
-    const copy = { at: diagCur.at, kind: diagCur.kind, events: diagCur.events.slice(), done: diagCur.done };
-    diagHist = [copy].concat(diagHist.filter((h) => h.at !== copy.at)).slice(0, 5);
-    diagSave();
-    diagRender();
-  }
-  function diagEnd(why, code, saved) {
-    if (!diagCur) return;
-    diagCur.events.push("saved" === (saved ? "saved" : "") ? "saved" : "nothing saved");
-    diagCur.done = true;
-    diagStore();
-  }
-  function diagWords(h) {
-    const out = [];
-    let results = 0;
-    const flush = () => { if (results) { out.push(results > 1 ? "result×" + results : "result"); results = 0; } };
-    for (const e of h.events) {
-      if (e === "result") { results++; continue; }
-      flush();
-      if (e === "start()" || e === "start() continue" || e === "start() retry") out.push(e === "start()" ? "start" : e.replace("start() ", "start "));
-      else if (e === "start" || e === "audiostart" || e === "soundstart" || e === "speechstart") out.push(e);
-      else if (e === "onend") out.push("end");
-      else if (e.startsWith("error:")) out.push(e.replace("error:", "error "));
-      else if (e === "watchdog") out.push("no onstart in 2s");
-      else if (e.startsWith("retry:")) out.push("retry");
-      else if (e === "stop()") out.push("tap stop");
-      else if (e.startsWith("paused")) out.push("paused");
-      else if (e === "resume") out.push("keep going");
-      else if (e === "done") out.push("Done");
-      else if (e === "saved" || e === "nothing saved") out.push(e);
-      else if (e === "wait-settle") out.push("waited");
-    }
-    flush();
-    return out.join(" → ");
-  }
-  const diagTime = (ts) => { try { return new Intl.DateTimeFormat("en-AU", { hour: "numeric", minute: "2-digit", second: "2-digit" }).format(new Date(ts)).replace(/\u202f/g, " "); } catch { return ""; } };
-  function diagRender() {
-    if (!diagEl) return;
-    const h = diagHist[0];
-    diagEl.hidden = !h;
-    diagEl.textContent = h ? "Last try: " + (diagWords(h) || "no events") : "";
-    if (diagListEl && !diagListEl.hidden) diagRenderList();
-  }
-  function diagRenderList() {
-    diagListEl.textContent = "";
-    diagHist.forEach((h, i) => {
-      const li = document.createElement("li");
-      li.textContent = (i + 1) + ". " + diagTime(h.at) + " – " + (diagWords(h) || "no events");
-      diagListEl.append(li);
-    });
-  }
-  function diagInit() {
-    diagHist = diagLoad();
-    // an attempt that was cut off by a reload or close
-    diagRender();
-    if (!diagEl) return;
-    diagEl.addEventListener("click", () => {
-      if (!diagListEl) return;
-      diagListEl.hidden = !diagListEl.hidden;
-      if (!diagListEl.hidden) diagRenderList();
-    });
-  }
-
   /* ---------- boot ---------- */
   notes = loadNotes();
   const restoredPause = restorePause();
   if (!restoredPause) recoverDraft();
-  restoreTypedBox();
   restoreTypedAuto();
-  diagInit();
-  cleanFreshQuery();
   render();
   if ("serviceWorker" in navigator) {
     // When an updated version takes over, reload once so the page and its code always match.
