@@ -4,7 +4,9 @@
   "use strict";
 
   const KEY = "leahvoicenotes:v1";
-  const START_WATCHDOG_MS = 3500;   // no sign the recogniser started -> give up and say so
+  const START_WATCHDOG_MS = 2000;   // no sign the recogniser started -> retry once with a fresh recogniser, then give up
+  const SETTLE_MS = 400;            // iOS can refuse a start() that comes too soon after the previous recogniser ended
+  const RETRY_GAP_MS = 450;         // pause before the single automatic retry with a fresh recogniser
   const STOP_GRACE_MS = 2500;       // asked to stop but no end event -> force-reset and still save
   const DRAFT_KEY = "leahvoicenotes:draft:v1";   // text heard in an unfinished note, so nothing is lost if the app is closed
 
@@ -198,11 +200,66 @@
       paused: false,      // recogniser ended by itself; waiting for "Tap to keep going" or Done
       betweenInstances: false,
       code: "",
-      startTimer: null, silenceTimer: null, graceTimer: null
+      retried: false,     // this start attempt already had its one automatic retry
+      deferred: false,    // start is waiting for the previous recogniser to finish
+      startTimer: null, silenceTimer: null, graceTimer: null, deferTimer: null
     };
   }
   const sessionText = (s) => joinParts(s.committed, s.current);
-  const clearTimers = (s) => { clearTimeout(s.startTimer); clearTimeout(s.silenceTimer); clearTimeout(s.graceTimer); };
+  // One place that clears every timer a session can own.
+  const clearTimers = (s) => {
+    clearTimeout(s.startTimer); clearTimeout(s.silenceTimer); clearTimeout(s.graceTimer); clearTimeout(s.deferTimer);
+    s.startTimer = s.silenceTimer = s.graceTimer = s.deferTimer = null;
+  };
+  // One place that puts every per-instance flag back to its starting value.
+  function resetInstanceFlags(s) {
+    s.started = false;
+    s.betweenInstances = false;
+    s.code = "";
+  }
+
+  /* Recogniser instances are never reused. "live" is the instance currently in use (if any).
+     Every instance carries its own id (liveId); handlers ignore events unless they come from
+     the live id, so a late event from an earlier take can never change the current one. */
+  let live = null;          // { rec, id, ended }
+  let liveId = 0;
+  let lastEndedAt = 0;      // when the previous recogniser last ended (onend/onerror), or was given up on
+
+  const HANDLERS = ["onstart", "onaudiostart", "onsoundstart", "onspeechstart", "onresult", "onerror", "onend"];
+  function detach(rec) {
+    if (!rec) return;
+    for (const h of HANDLERS) { try { rec[h] = null; } catch { /* ignore */ } }
+  }
+  // Retire the current instance: detach its handlers, abort it if still running, and remember
+  // when it finished so the next start can wait for iOS to settle.
+  function retireLive(abort) {
+    const L = live;
+    live = null;
+    liveId++;                                   // anything still arriving from L is now stale
+    if (!L) return;
+    if (L.ended) { detach(L.rec); return; }
+    settling = { until: Date.now() + SETTLE_MS + 150, ended: false, endedAt: 0 };
+    // still running: abort, and watch (only) for its end so we know when the mic is free
+    for (const h of HANDLERS) { if (h !== "onend" && h !== "onerror") { try { L.rec[h] = null; } catch { /* ignore */ } } }
+    const mark = () => { if (!L.ended) { L.ended = true; lastEndedAt = Date.now(); if (settling) { settling.ended = true; settling.endedAt = lastEndedAt; } } detach(L.rec); };
+    try { L.rec.onend = mark; } catch { /* ignore */ }
+    try { L.rec.onerror = mark; } catch { /* ignore */ }
+    if (abort) { try { L.rec.abort(); } catch { /* ignore */ } }
+    // if it never reports its end, stop counting on it after the settle time
+    setTimeout(() => { if (!L.ended) { L.ended = true; lastEndedAt = Date.now(); if (settling) { settling.ended = true; settling.endedAt = lastEndedAt; } detach(L.rec); } }, SETTLE_MS + 150);
+  }
+  // Pending starts call this: true once the previous recogniser has ended and SETTLE_MS has
+  // passed since then, or once the short cap (SETTLE_MS + 150) has run out.
+  let settling = null;      // { since, until } while a retired instance may still be winding down
+  function settledNow() {
+    const now = Date.now();
+    if (settling) {
+      if (now >= settling.until) { settling = null; return true; }
+      if (settling.ended && now - settling.endedAt >= SETTLE_MS) { settling = null; return true; }
+      return false;
+    }
+    return now - lastEndedAt >= SETTLE_MS;
+  }
 
   // Safety copy of the unfinished text (not a saved note). Removed once the note is saved.
   function writeDraft(s) {
@@ -219,6 +276,8 @@
     clearTimers(s);
     s.paused = true;
     s.rec = null;
+    // the instance has ended by itself; retire it (no abort needed) so nothing late leaks in
+    if (live) { live.ended = true; lastEndedAt = Date.now(); detach(live.rec); live = null; liveId++; }
     writeDraft(s);
     const text = sessionText(s);
     logSpeech("paused:" + (problem || "ok") + ":" + text.length);
@@ -233,6 +292,16 @@
     if (s.finished) return;
     s.finished = true;
     clearTimers(s);
+    if (live && live.rec === s.rec) {
+      if (live.ended) { detach(live.rec); live = null; liveId++; }
+      else retireLive(true);
+    }
+    s.rec = null;
+    const endCode = s.code;
+    resetInstanceFlags(s);
+    s.code = endCode;
+    s.paused = false;
+    s.deferred = false;
     if (session === s) session = null;            // never leave the controller stuck
     setRecordUi("idle");
     setLive("", false);
@@ -261,23 +330,57 @@
     }
   }
 
-  // Starts one recogniser instance for the session. For the first instance this MUST run
-  // synchronously inside the tap handler (iOS needs the user gesture).
-  function startInstance(s, isRestart) {
+  // A start failed (threw, ended straight away without starting, or never signalled a start).
+  // Retry once with a brand-new instance after a short gap; after that, give up cleanly.
+  function startFailed(s, isRestart, code) {
+    if (s.finished) return;
+    clearTimeout(s.startTimer);
+    if (!s.retried && !s.userStopped) {
+      s.retried = true;
+      logSpeech("retry:" + code);
+      retireLive(true);
+      s.rec = null;
+      resetInstanceFlags(s);
+      setRecordUi("starting");
+      setStatus("Starting…");
+      s.deferTimer = setTimeout(() => {
+        s.deferTimer = null;
+        if (s.finished || session !== s) return;
+        if (s.userStopped) { finishSession(s, "stopped-before-retry"); return; }
+        startInstance(s, isRestart, true);
+      }, RETRY_GAP_MS);
+      return;
+    }
+    s.code = s.code || code;
+    retireLive(true);
+    if (isRestart && sessionText(s)) { pauseSession(s, s.code === "start-failed" ? "start-failed" : "no-start"); return; }
+    finishSession(s, "start-failed");
+  }
+
+  // Starts one NEW recogniser instance for the session. For the first instance this MUST run
+  // synchronously inside the tap handler (iOS needs the user gesture) unless the previous
+  // recogniser has not settled yet; then it waits briefly first.
+  function startInstance(s, isRestart, isRetry) {
+    if (s.finished) return;
+    if (!isRetry) s.retried = false;
+    // fresh take / fresh continue: make sure no earlier instance is still attached
+    if (live) retireLive(true);
     const Ctor = speechCtor();
     const myId = ++s.instance;
-    s.started = false;
+    resetInstanceFlags(s);
     s.current = "";
     s.instanceAt = Date.now();
-    s.committedLenAtInstanceStart = s.committed.length;
     let rec;
-    const stale = () => s.finished || myId !== s.instance;
+    const stale = () => s.finished || myId !== s.instance || !live || live.id !== myLiveId;
+    let myLiveId = 0;
     try {
       rec = new Ctor();
       rec.lang = "en-AU";
       rec.continuous = true;
       rec.interimResults = true;
       rec.maxAlternatives = 1;
+      myLiveId = ++liveId;
+      live = { rec, id: myLiveId, ended: false };
 
       const markStarted = (why) => {
         if (stale()) return;
@@ -312,6 +415,12 @@
         if (stale()) return;
         const c = (e && e.error) || "unknown";
         logSpeech("error:" + c);
+        // iOS refusing a start that came too soon: retry once with a fresh instance
+        if (!s.started && !s.userStopped && (c === "audio-capture" || c === "aborted") && !s.retried) {
+          s.instance++;
+          startFailed(s, isRestart, c);
+          return;
+        }
         if (c === "aborted" || c === "no-speech") return;   // not real failures; onend decides
         s.code = s.code || c;
       };
@@ -319,8 +428,15 @@
       rec.onend = () => {
         if (stale()) return;
         logSpeech("onend");
+        if (live) { live.ended = true; lastEndedAt = Date.now(); }
         s.committed = joinParts(s.committed, s.current);
         s.current = "";
+        if (!s.started && !s.userStopped && !sessionText(s) && !s.retried && (!s.code || s.code === "aborted" || s.code === "audio-capture")) {
+          // ended straight away without ever starting: typically iOS not ready yet
+          s.instance++;
+          startFailed(s, isRestart, s.code || "no-start");
+          return;
+        }
         if (s.userStopped) { finishSession(s, "stopped"); return; }
         // Ended by itself while the user still wants to record: wait for her tap, never restart on our own.
         const fatal = s.code && !["no-speech"].includes(s.code);
@@ -335,32 +451,50 @@
       };
 
       s.rec = rec;
-      logSpeech(isRestart ? "start() continue" : "start()");
-      rec.start();                                  // synchronous with the tap for the first instance
-      s.betweenInstances = false;
-      if (s.userStopped && isRestart) {           // user tapped stop before the restart began
-        try { rec.stop(); } catch { /* ignore */ }
-      }
-      // watchdog: never leave the button looking dead
-      clearTimeout(s.startTimer);
-      s.startTimer = setTimeout(() => {
-        if (stale() || s.started) return;
-        logSpeech("watchdog");
-        if (isRestart && sessionText(s)) {
-          // continuing never got going: keep what we heard and wait, paused, for another tap
-          s.instance++;                             // ignore late events from this instance
-          try { rec.abort(); } catch { /* ignore */ }
-          pauseSession(s, "no-start");
+      const begin = () => {
+        if (stale()) return;
+        s.deferred = false;
+        logSpeech(isRetry ? "start() retry" : isRestart ? "start() continue" : "start()");
+        try {
+          rec.start();                                // synchronous with the tap unless deferred
+        } catch (err) {
+          logSpeech("throw:" + (err && err.name));
+          s.instance++;
+          startFailed(s, isRestart, "start-failed");
           return;
         }
-        s.code = s.code || "no-start";
-        s.instance++;
-        try { rec.abort(); } catch { /* ignore */ }
-        finishSession(s, "watchdog");
-      }, START_WATCHDOG_MS);
+        s.betweenInstances = false;
+        if (s.userStopped) { try { rec.stop(); } catch { /* ignore */ } }
+        clearTimeout(s.startTimer);
+        s.startTimer = setTimeout(() => {
+          if (stale() || s.started) return;
+          logSpeech("watchdog");
+          s.instance++;                               // ignore late events from this instance
+          startFailed(s, isRestart, "no-start");
+        }, START_WATCHDOG_MS);
+      };
+
+      if (isRetry) {
+        // retrying: wait for the previous recogniser to settle
+        if (settledNow()) begin();
+        else {
+          s.deferred = true;
+          logSpeech("wait-settle");
+          const poll = () => {
+            s.deferTimer = null;
+            if (s.finished || session !== s) return;
+            if (settledNow()) begin();
+            else s.deferTimer = setTimeout(poll, 50);
+          };
+          s.deferTimer = setTimeout(poll, 50);
+        }
+      } else {
+        // new take from a tap: start synchronously so iOS sees the user gesture.
+        // (If the previous take ended moments ago and iOS refuses, the retry above handles it.)
+        begin();
+      }
     } catch (err) {
       logSpeech("throw:" + (err && err.name));
-      if (isRestart && sessionText(s)) { pauseSession(s, "start-failed"); return; }
       s.code = s.code || "start-failed";
       finishSession(s, "throw");
     }
@@ -372,7 +506,7 @@
     setRecordUi("saving");
     setStatus("Saving…");
     logSpeech("stop()");
-    if (!s.rec) { finishSession(s, "stopped-no-rec"); return; }
+    if (!s.rec || s.deferred) { finishSession(s, "stopped-no-rec"); return; }
     try { s.rec.stop(); } catch { /* ignore */ }
     clearTimeout(s.graceTimer);
     s.graceTimer = setTimeout(() => {
@@ -563,7 +697,35 @@
   recoverDraft();
   restoreTypedAuto();
   render();
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
+  if ("serviceWorker" in navigator) {
+    // When an updated version takes over, reload once so the page and its code always match.
+    // Only when an older version was already controlling the page, never while recording,
+    // and never twice in a row.
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController || reloaded) return;
+      const go = () => {
+        if (session) return false;                       // wait until the note is finished
+        if (clean(typeInput.value)) autoSaveTyped();
+        try {
+          if (sessionStorage.getItem("leahvoicenotes:swreload") === "1") return true;
+          sessionStorage.setItem("leahvoicenotes:swreload", "1");
+        } catch { /* ignore */ }
+        reloaded = true;
+        location.reload();
+        return true;
+      };
+      if (!go()) {
+        const t = setInterval(() => { if (go()) clearInterval(t); }, 1000);
+      }
+    });
+    navigator.serviceWorker.register("./sw.js").then((reg) => {
+      try { reg.update(); } catch { /* ignore */ }
+    }).catch(() => {});
+    // once the page has been up a while, allow a future update to reload again
+    setTimeout(() => { try { sessionStorage.removeItem("leahvoicenotes:swreload"); } catch { /* ignore */ } }, 15000);
+  }
 
   // small hook for tests / debugging
   window.__voiceNotes = {
